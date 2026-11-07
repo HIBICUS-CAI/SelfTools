@@ -1,0 +1,63 @@
+name: FastReplacer benchmark
+
+# ripgrep との速度比較 (5 GiB x 10 ファイル、1,800 万件一致)。手動実行、またはこのファイル/ベンチスクリプトの変更時のみ
+on:
+  push:
+    paths:
+      - '.github/workflows/fastreplacer-bench.yml'
+      - 'FastReplacer/tests/bench_rg.py'
+  workflow_dispatch:
+    inputs:
+      files:
+        description: 'ファイル数'
+        default: '10'
+      size_gib:
+        description: '1 ファイルのサイズ (GiB)'
+        default: '5'
+      total_hits:
+        description: '全体の一致件数'
+        default: '18000000'
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: microsoft/setup-msbuild@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Environment info
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}
+          (Get-CimInstance Win32_Processor).Name
+          [Environment]::ProcessorCount
+          [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory/1GB,1)
+
+      - name: Build FastReplacer (MSVC, Release x64)
+        run: msbuild FastReplacer\FastReplacer.vcxproj /m /v:minimal /p:Configuration=Release /p:Platform=x64 /p:OutDir=${{ github.workspace }}\out\
+
+      - name: Get ripgrep
+        shell: pwsh
+        run: |
+          $v = '14.1.1'
+          Invoke-WebRequest "https://github.com/BurntSushi/ripgrep/releases/download/$v/ripgrep-$v-x86_64-pc-windows-msvc.zip" -OutFile rg.zip
+          Expand-Archive rg.zip -DestinationPath rgdir
+          Copy-Item (Get-ChildItem rgdir -Recurse -Filter rg.exe).FullName out\rg.exe
+          out\rg.exe --version
+
+      - name: Benchmark
+        run: >
+          python FastReplacer\tests\bench_rg.py out\FastReplacer.exe out\rg.exe "${{ runner.temp }}"
+          --files ${{ github.event.inputs.files || '10' }}
+          --size-gib ${{ github.event.inputs.size_gib || '5' }}
+          --total-hits ${{ github.event.inputs.total_hits || '18000000' }}
+          --runs 2
