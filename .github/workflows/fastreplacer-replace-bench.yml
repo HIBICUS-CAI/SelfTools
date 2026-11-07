@@ -1,0 +1,49 @@
+name: FastReplacer replace benchmark
+
+# 置換の負荷テスト (3 GiB x 5 ファイル、少数一致 / 大量一致、結果の全バイト照合)。手動実行、またはこのファイル/スクリプトの変更時のみ
+on:
+  push:
+    paths:
+      - '.github/workflows/fastreplacer-replace-bench.yml'
+      - 'FastReplacer/tests/replace_bench.py'
+  workflow_dispatch:
+    inputs:
+      files:
+        description: 'ファイル数'
+        default: '5'
+      size_gib:
+        description: '1 ファイルのサイズ (GiB)'
+        default: '3'
+
+permissions:
+  contents: read
+
+jobs:
+  replace-bench:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: microsoft/setup-msbuild@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Environment info
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}
+          (Get-CimInstance Win32_Processor).Name
+          [Environment]::ProcessorCount
+          [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory/1GB,1)
+      - name: Build FastReplacer (MSVC, Release x64)
+        run: msbuild FastReplacer\FastReplacer.vcxproj /m /v:minimal /p:Configuration=Release /p:Platform=x64 /p:OutDir=${{ github.workspace }}\out\
+      - name: Install psutil
+        run: python -m pip install psutil
+      - name: Replace benchmark
+        run: >
+          python FastReplacer\tests\replace_bench.py out\FastReplacer.exe "${{ runner.temp }}"
+          --files ${{ github.event.inputs.files || '5' }}
+          --size-gib ${{ github.event.inputs.size_gib || '3' }}
+          --runs 2
