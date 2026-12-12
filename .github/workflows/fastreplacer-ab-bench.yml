@@ -1,0 +1,54 @@
+name: FastReplacer before/after benchmark
+
+# 検索結果出力の高速化 (44a87c0) の前後比較。手動実行、またはこのファイル/スクリプトの変更時のみ
+on:
+  push:
+    paths:
+      - '.github/workflows/fastreplacer-ab-bench.yml'
+      - 'FastReplacer/tests/ab_bench.py'
+  workflow_dispatch:
+    inputs:
+      before:
+        description: '比較元のコミット'
+        default: '58bab39'
+      after:
+        description: '比較先のコミット'
+        default: '44a87c0'
+
+permissions:
+  contents: read
+
+jobs:
+  ab-bench:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      PYTHONUTF8: '1'
+      BEFORE: ${{ github.event.inputs.before || '58bab39' }}
+      AFTER: ${{ github.event.inputs.after || '44a87c0' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: microsoft/setup-msbuild@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Environment info
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}
+          (Get-CimInstance Win32_Processor).Name
+          [Environment]::ProcessorCount
+          [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory/1GB,1)
+      - name: Build before / after (MSVC, Release x64)
+        shell: pwsh
+        run: |
+          foreach ($p in @(@{n='before'; c=$env:BEFORE}, @{n='after'; c=$env:AFTER})) {
+            git worktree add "..\wt_$($p.n)" $p.c
+            git -C "..\wt_$($p.n)" log --oneline -1
+            msbuild "..\wt_$($p.n)\FastReplacer\FastReplacer.vcxproj" /m /v:minimal /p:Configuration=Release /p:Platform=x64 "/p:OutDir=${{ github.workspace }}\out_$($p.n)\"
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+      - name: Before/after benchmark
+        run: python FastReplacer\tests\ab_bench.py out_before\FastReplacer.exe out_after\FastReplacer.exe "${{ runner.temp }}" --runs 3
