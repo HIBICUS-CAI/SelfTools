@@ -65,6 +65,28 @@ jobs:
           TMP: ${{ runner.temp }}
           TEMP: ${{ runner.temp }}
 
+      - name: Random comparison test (Shift_JIS)
+        run: python FastReplacer\tests\test_fastreplacer.py out\FastReplacer.exe --cases 300 --seed 3 --encoding sjis
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+
+      - name: Random comparison test (GBK)
+        run: python FastReplacer\tests\test_fastreplacer.py out\FastReplacer.exe --cases 300 --seed 4 --encoding gbk
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+
+      - name: Random comparison test (Shift_JIS / GBK, SSE2 path)
+        run: |
+          python FastReplacer\tests\test_fastreplacer.py out\FastReplacer.exe --cases 100 --seed 5 --encoding sjis
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python FastReplacer\tests\test_fastreplacer.py out\FastReplacer.exe --cases 100 --seed 6 --encoding gbk
+        env:
+          FASTREPLACER_NO_AVX2: '1'
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+
       - name: Large file test (> 4 GiB)
         run: python FastReplacer\tests\bigfile_test.py out\FastReplacer.exe "${{ runner.temp }}"
 

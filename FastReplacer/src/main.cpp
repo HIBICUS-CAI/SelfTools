@@ -13,6 +13,7 @@
 #include <thread>
 #include <vector>
 
+#include "Encoding.h"
 #include "Matcher.h"
 #include "Pager.h"
 #include "Platform.h"
@@ -44,7 +45,9 @@ struct Config
 {
     std::string folder;
     std::vector<std::string> finds;
-    std::string replace;
+    std::string replace;       // 置換文字列 (UTF-8。表示用)
+    std::string replaceBytes;  // 置換文字列 (対象の文字コードのバイト列。書き込み用)
+    const Codec* codec = &Codec::Utf8();
     bool hasReplace = false;
     bool searchOnly = false;
     bool recursive = false;
@@ -62,7 +65,7 @@ struct Config
 void PrintUsage()
 {
     std::fputs(
-        "FastReplacer - フォルダ内の全ファイルを UTF-8 テキストとして高速に検索/置換\n"
+        "FastReplacer - フォルダ内の全ファイルをテキスト (UTF-8 / Shift_JIS / GBK) として高速に検索/置換\n"
         "\n"
         "使い方:\n"
         "  FastReplacer <フォルダ> -f <検索> [-f <検索2> ...] -r <置換> [オプション]   置換モード\n"
@@ -81,6 +84,7 @@ void PrintUsage()
         "  -o, --report <path>    結果をファイルに書き出す (指定時のみ。検索モードでは画面表示の代わり)\n"
         "  -W, --width <cols>     結果 1 項目の表示幅 (桁)。検索文字を中央に、前後文を 1 行に収める\n"
         "                         (既定: 端末の幅。取得できなければ 160)\n"
+        "  -E, --encoding <name>  対象ファイルの文字コード: utf-8 (既定) / shift_jis (sjis, cp932) / gbk (cp936, gb2312)\n"
         "  -t, --threads <n>      スレッド数 (既定: 論理コア数)\n"
         "      --tempfile         画面表示用の結果をメモリではなく一時ファイルに置く (結果が膨大な場合向け)\n"
         "      --sequential       ファイルを 1 つずつ処理する (既定は書き出しと次ファイルの検索を重ねる。\n"
@@ -169,6 +173,7 @@ int ParseArgs(const std::vector<std::string>& a, Config& cfg)
         kReport,
         kThreads,
         kWidth,
+        kEncoding,
         kSeq,
         kTemp,
         kChunk,
@@ -186,7 +191,7 @@ int ParseArgs(const std::vector<std::string>& a, Config& cfg)
         {'f', "find", kFind, true},          {'r', "replace", kReplace, true},  {'s', "search-only", kSearch, false},
         {'c', "match-case", kCase, false},   {'w', "whole-word", kWord, false}, {'R', "recursive", kRec, false},
         {'e', "escape", kEsc, false},        {'o', "report", kReport, true},
-        {'t', "threads", kThreads, true},    {'W', "width", kWidth, true},    {0, "sequential", kSeq, false}, {0, "tempfile", kTemp, false},         {0, "chunk-size", kChunk, true},  // テスト用 (非公開)
+        {'t', "threads", kThreads, true},    {'W', "width", kWidth, true},    {'E', "encoding", kEncoding, true},    {0, "sequential", kSeq, false}, {0, "tempfile", kTemp, false},         {0, "chunk-size", kChunk, true},  // テスト用 (非公開)
         {'h', "help", kHelp, false},
     };
 
@@ -216,6 +221,14 @@ int ParseArgs(const std::vector<std::string>& a, Config& cfg)
         case kReport: cfg.reportPath = v; break;
         case kThreads: cfg.threads = (unsigned)std::strtoul(v.c_str(), nullptr, 10); break;
         case kWidth: cfg.width = (int)std::strtol(v.c_str(), nullptr, 10); break;
+        case kEncoding:
+            cfg.codec = Codec::Find(v);
+            if (!cfg.codec)
+            {
+                std::fprintf(stderr, "エラー: 不明な文字コード %s (utf-8 / shift_jis / gbk)\n", v.c_str());
+                return 2;
+            }
+            break;
         case kSeq: cfg.sequential = true; break;
         case kTemp: cfg.viewTempFile = true; break;
         case kChunk: cfg.chunk = std::max<uint64_t>(1, std::strtoull(v.c_str(), nullptr, 10)); break;
@@ -577,23 +590,24 @@ std::string ItemLabel(uint64_t line, uint64_t col, uint64_t pos, uint32_t pat, b
 }
 
 // テキスト出力用の 1 行 (検索文字を中央に、全体を width 桁に収める。一致は【】で囲む)
-void AppendItemText(std::string& out, const uint8_t* t, uint64_t n, const Match& m, uint64_t line, uint64_t col, bool multi, int width)
+void AppendItemText(std::string& out, const uint8_t* t, uint64_t n, const Match& m, uint64_t line, uint64_t col, bool multi, int width,
+                    const Codec* cd)
 {
     const size_t start = out.size();
-    out += "  L";
+    out.append("  L", 3);
     AppendU64(out, line);
-    out += ":C";
+    out.append(":C", 2);
     AppendU64(out, col);
-    out += "  @";
+    out.append("  @", 3);
     AppendU64(out, m.pos);
     if (multi)
     {
-        out += "  #";
+        out.append("  #", 3);
         AppendU64(out, (uint64_t)m.pat + 1);
     }
-    out += "  ";
+    out.append("  ", 2);  // (リテラルの += は strlen 呼び出しになり、一致ごとに走るため長さを明示)
     const int labelWidth = (int)(out.size() - start);  // ラベルは ASCII のみ
-    view::AppendContextText(out, t, n, m.pos, m.len, std::max(8, width - labelWidth - 4));
+    view::AppendContextText(out, t, n, m.pos, m.len, std::max(8, width - labelWidth - 4), cd);
     out.push_back('\n');
 }
 
@@ -601,7 +615,7 @@ void AppendItemText(std::string& out, const uint8_t* t, uint64_t n, const Match&
 class ViewData : public pager::Source
 {
 public:
-    ViewData(int fixedWidth, bool multi) : fixedWidth_(fixedWidth), multi_(multi) {}
+    ViewData(int fixedWidth, bool multi, const Codec* codec) : fixedWidth_(fixedWidth), multi_(multi), codec_(codec) {}
     ~ViewData() override { Cleanup(); }
 
     bool Begin(bool tempFile, std::string& err)
@@ -697,7 +711,7 @@ public:
         const int width = (fixedWidth_ > 0 ? fixedWidth_ : cols) + (int)hscroll;
         const int budget = std::max(8, width - view::TextWidth(label));
         view::Context cx;
-        view::BuildContext(f->Data(), f->Size(), it.pos, it.len, budget, cx);
+        view::BuildContext(f->Data(), f->Size(), it.pos, it.len, budget, cx, codec_);
         view::AppendClipped(out, label, col, hscroll, (uint64_t)cols);
         view::AppendClipped(out, std::string((size_t)cx.pad, ' '), col, hscroll, (uint64_t)cols);
         view::AppendClipped(out, cx.left, col, hscroll, (uint64_t)cols);
@@ -739,6 +753,7 @@ private:
 
     const int fixedWidth_;
     const bool multi_;
+    const Codec* codec_;  // Shift_JIS / GBK のときのみ
     std::vector<std::string> texts_;
     std::vector<Seg> segs_;
     std::vector<uint64_t> segStart_;
@@ -977,39 +992,72 @@ void Processor::WriteSearchReport(const Job& job, plat::TextWriter* rep, ViewDat
     const size_t nChunks = (size_t)((n + cs - 1) / cs);
     const bool multi = m_.Count() > 1;
 
-    // 1) チャンクごとの改行数と「最後の改行以降の文字数」
+    // 0) 区間分け: UTF-8 はチャンクそのまま。Shift_JIS / GBK は区間の先頭が文字の先頭になるよう、
+    //    各チャンクの先頭付近で「先行バイトになり得ないバイト」の直後に区切る (見つからないチャンクは前の区間に含める)
+    const Codec* cd = cfg_.codec->IsDbcs() ? cfg_.codec : nullptr;
+    std::vector<uint64_t> segB;  // 区間の先頭 (末尾に n)
+    segB.reserve(nChunks + 1);
+    if (!cd)
+    {
+        for (size_t c = 0; c < nChunks; ++c) segB.push_back(c * cs);
+    }
+    else
+    {
+        std::vector<uint64_t> st(nChunks, UINT64_MAX);
+        if (nChunks) st[0] = 0;
+        ParallelFor(cfg_.threads, nChunks > 1 ? nChunks - 1 : 0,
+                    [&](size_t k)
+                    {
+                        const size_t c = k + 1;
+                        const uint64_t b = c * cs, e = std::min(n, b + cs);
+                        for (uint64_t i = b; i < e; ++i)
+                            if (!cd->Lead(t[i]))
+                            {
+                                st[c] = i + 1;
+                                return;
+                            }
+                    });
+        for (uint64_t v : st)
+            if (v != UINT64_MAX && v < n && (segB.empty() || v > segB.back())) segB.push_back(v);
+    }
+    const size_t nSeg = segB.size();
+    segB.push_back(n);
+
+    // 1) 区間ごとの改行数と「最後の改行以降の文字数」
     struct Sum
     {
         uint64_t nl = 0, tailChars = 0;
         size_t mBegin = 0, mEnd = 0;
     };
-    std::vector<Sum> sums(nChunks);
+    std::vector<Sum> sums(nSeg);
     {
         size_t j = 0;
-        for (size_t c = 0; c < nChunks; ++c)
+        for (size_t c = 0; c < nSeg; ++c)
         {
-            const uint64_t e = std::min(n, (uint64_t)(c + 1) * cs);
             sums[c].mBegin = j;
-            while (j < all.size() && all[j].pos < e) ++j;
+            while (j < all.size() && all[j].pos < segB[c + 1]) ++j;
             sums[c].mEnd = j;
         }
     }
-    // 最後の一致を含むチャンクより後ろは行番号の計算に不要
-    const size_t needChunks = all.empty() ? 0 : (size_t)(all.back().pos / cs) + 1;
-    ParallelFor(cfg_.threads, needChunks,
+    // 最後の一致を含む区間より後ろは行番号の計算に不要
+    size_t needSegs = 0;
+    for (size_t c = 0; c < nSeg; ++c)
+        if (sums[c].mEnd > sums[c].mBegin) needSegs = c + 1;
+    ParallelFor(cfg_.threads, needSegs,
                 [&](size_t c)
                 {
-                    const uint64_t b = c * cs, e = std::min(n, b + cs);
-                    sums[c].nl = (job.chunkCounted.size() == nChunks && job.chunkCounted[c]) ? job.chunkNl[c] : simd::CountByte(t + b, e - b, '\n');
+                    const uint64_t b = segB[c], e = segB[c + 1];
+                    const bool fused = !cd && job.chunkCounted.size() == nChunks && job.chunkCounted[c];  // 検索時に数えた値 (UTF-8 のみ)
+                    sums[c].nl = fused ? job.chunkNl[c] : simd::CountByte(t + b, e - b, '\n');
                     const uint8_t* last = sums[c].nl ? simd::FindLastByte(t + b, e - b, '\n') : nullptr;
                     const uint64_t from = last ? (uint64_t)(last - t) + 1 : b;
-                    sums[c].tailChars = simd::CountCodePoints(t + from, e - from);
+                    sums[c].tailChars = cd ? cd->CountChars(t, n, from, e) : simd::CountCodePoints(t + from, e - from);
                 });
 
     // 2) 先頭からの累積 (行番号の基準, 行頭からの文字数の持ち越し)
-    std::vector<uint64_t> baseLine(nChunks), carryCol(nChunks);
+    std::vector<uint64_t> baseLine(nSeg), carryCol(nSeg);
     uint64_t line = 1, col = 0;
-    for (size_t c = 0; c < nChunks; ++c)
+    for (size_t c = 0; c < nSeg; ++c)
     {
         baseLine[c] = line;
         carryCol[c] = col;
@@ -1056,7 +1104,7 @@ void Processor::WriteSearchReport(const Job& job, plat::TextWriter* rep, ViewDat
     };
     const int width = cfg_.textWidth;
     OrderedPipeline<Out>(
-        cfg_.threads, nChunks,
+        cfg_.threads, nSeg,
         [&](size_t c, Out& out)
         {
             const Sum& s = sums[c];
@@ -1065,16 +1113,30 @@ void Processor::WriteSearchReport(const Job& job, plat::TextWriter* rep, ViewDat
                 out.items.reserve(s.mEnd - s.mBegin);
             else
                 out.text.reserve((s.mEnd - s.mBegin) * (size_t)(width + 16));
-            uint64_t pos = c * cs, ln = baseLine[c], cl = carryCol[c];
+            uint64_t pos = segB[c], ln = baseLine[c], cl = carryCol[c];
             for (size_t k = s.mBegin; k < s.mEnd; ++k)
             {
                 const Match& m = all[k];
-                simd::AdvanceLineCol(t + pos, m.pos - pos, ln, cl);
+                if (!cd)
+                    simd::AdvanceLineCol(t + pos, m.pos - pos, ln, cl);
+                else
+                {
+                    // Shift_JIS / GBK: 改行 (0x0A) は 2 バイト文字の一部にならないので改行はバイトで数え、列は文字数で数える
+                    const uint64_t nl = simd::CountByte(t + pos, m.pos - pos, '\n');
+                    if (nl)
+                    {
+                        ln += nl;
+                        const uint64_t ls = (uint64_t)(simd::FindLastByte(t + pos, m.pos - pos, '\n') - t) + 1;
+                        cl = cd->CountChars(t, n, ls, m.pos);
+                    }
+                    else
+                        cl += cd->CountChars(t, n, pos, m.pos);
+                }
                 pos = m.pos;
                 if (view)
                     out.items.push_back(Item{m.pos, ln, cl + 1, m.len, m.pat});
                 else
-                    AppendItemText(out.text, t, n, m, ln, cl + 1, multi, width);
+                    AppendItemText(out.text, t, n, m, ln, cl + 1, multi, width, cd);
             }
         },
         [&](size_t, Out& out)
@@ -1095,7 +1157,7 @@ bool Processor::WriteReplaced(const Job& job, const NativePath& tmp, uint64_t ne
 {
     const uint8_t* t = job.in.Data();
     const std::vector<Match>& all = job.all;
-    const std::string& rep = cfg_.replace;
+    const std::string& rep = cfg_.replaceBytes;
     const uint64_t rl = rep.size();
     const size_t M = all.size();
 
@@ -1199,7 +1261,7 @@ void Processor::Output(Job& job)
 
     uint64_t removed = 0;
     for (const Match& m : job.all) removed += m.len;
-    st.newSize = st.size - removed + (uint64_t)job.all.size() * cfg_.replace.size();
+    st.newSize = st.size - removed + (uint64_t)job.all.size() * cfg_.replaceBytes.size();
     const NativePath tmp = job.path + FR_NATIVE(".frtmp");
     std::string err;
     if (!WriteReplaced(job, tmp, st.newSize, err))
@@ -1251,10 +1313,22 @@ int Run(const std::vector<std::string>& args)
             std::fprintf(stderr, "エラー: 置換文字列が UTF-8 として不正です\n");
             return 2;
         }
+        // 置換文字列を対象の文字コードへ変換 (表せない文字はエラー)
+        if (!cfg.codec->IsDbcs())
+            cfg.replaceBytes = cfg.replace;
+        else
+            for (char32_t cp : tmp)
+                if (!cfg.codec->Encode(cp, cfg.replaceBytes))
+                {
+                    std::string c;
+                    utf8::Append(c, cp);
+                    std::fprintf(stderr, "エラー: 置換文字列: 文字 '%s' (U+%04X) は %s で表せません\n", c.c_str(), (unsigned)cp, cfg.codec->Name());
+                    return 2;
+                }
     }
     MultiMatcher matcher;
     std::string err;
-    if (!matcher.Compile(pats, cfg.opt, err))
+    if (!matcher.Compile(pats, cfg.opt, cfg.codec, err))
     {
         std::fprintf(stderr, "エラー: %s\n", err.c_str());
         return 2;
@@ -1285,7 +1359,7 @@ int Run(const std::vector<std::string>& args)
     NativePath reportPath;
     if (toPager)
     {
-        view = std::make_unique<ViewData>(cfg.width, cfg.finds.size() > 1);
+        view = std::make_unique<ViewData>(cfg.width, cfg.finds.size() > 1, cfg.codec->IsDbcs() ? cfg.codec : nullptr);
         if (!view->Begin(cfg.viewTempFile, err))
         {
             std::fprintf(stderr, "エラー: %s\n", err.c_str());
@@ -1315,8 +1389,9 @@ int Run(const std::vector<std::string>& args)
                 files.end());
 
     const char* mode = cfg.searchOnly ? "検索のみ" : "置換";
-    std::printf("FastReplacer  モード: %s  大小区別: %s  単語単位: %s  検索文字列: %zu 個  スレッド: %u  AVX2: %s\n", mode,
-                cfg.opt.matchCase ? "ON" : "OFF", cfg.opt.wholeWord ? "ON" : "OFF", cfg.finds.size(), cfg.threads, simd::HasAvx2() ? "ON" : "OFF");
+    std::printf("FastReplacer  モード: %s  文字コード: %s  大小区別: %s  単語単位: %s  検索文字列: %zu 個  スレッド: %u  AVX2: %s\n", mode,
+                cfg.codec->Name(), cfg.opt.matchCase ? "ON" : "OFF", cfg.opt.wholeWord ? "ON" : "OFF", cfg.finds.size(), cfg.threads,
+                simd::HasAvx2() ? "ON" : "OFF");
     std::printf("フォルダ: %s  (%zu ファイル)\n", plat::ToUtf8(dir).c_str(), files.size());
 
     // 検索文字列の一覧と書式 (標準出力・ページャ用の見出し)
@@ -1343,6 +1418,7 @@ int Run(const std::vector<std::string>& args)
         h += "FastReplacer レポート\n";
         h += "日時      : " + NowString(false) + "\n";
         h += std::string("モード    : ") + mode + "\n";
+        h += std::string("文字コード: ") + cfg.codec->Name() + "\n";
         h += "フォルダ  : " + plat::ToUtf8(dir) + (cfg.recursive ? "  (サブフォルダ含む)" : "") + "\n";
         for (size_t k = 0; k < cfg.finds.size(); ++k)
         {

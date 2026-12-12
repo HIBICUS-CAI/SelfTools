@@ -77,17 +77,21 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="src\main.cpp" />
+    <ClCompile Include="src\Encoding.cpp" />
     <ClCompile Include="src\Matcher.cpp" />
     <ClCompile Include="src\Pager.cpp" />
     <ClCompile Include="src\Platform.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="src\Encoding.h" />
     <ClInclude Include="src\Matcher.h" />
     <ClInclude Include="src\Pager.h" />
     <ClInclude Include="src\Platform.h" />
   </ItemGroup>
   <ItemGroup>
     <None Include="src\UnicodeData.inc" />
+    <None Include="src\CodePageData.inc" />
+    <None Include="tools\gen_codepage.py" />
     <None Include="tools\gen_unicode.py" />
     <None Include="tests\test_fastreplacer.py" />
     <None Include="tests\bigfile_test.py" />

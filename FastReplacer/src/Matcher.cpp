@@ -1,7 +1,10 @@
 #include "Matcher.h"
 
+#include "Encoding.h"
+
 #include <algorithm>
 #include <bit>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -373,18 +376,38 @@ static int ByteFreq(uint8_t b)
     return 10;
 }
 
-static Matcher::Variant MakeVariant(char32_t cp)
+// cp を表すバイト列 (UTF-8 は 1 つ、Shift_JIS / GBK は同じ文字の別コードを含めて全て)
+static void MakeVariants(char32_t cp, const Codec* codec, std::vector<Matcher::Variant>& out)
 {
-    std::string s;
-    utf8::Append(s, cp);
-    Matcher::Variant v{};
-    v.len = (uint8_t)s.size();
-    std::memcpy(v.b, s.data(), s.size());
-    return v;
+    std::vector<std::string> enc;
+    if (codec)
+        codec->AllEncodings(cp, enc);
+    else
+    {
+        enc.emplace_back();
+        utf8::Append(enc.back(), cp);
+    }
+    for (const std::string& s : enc)
+    {
+        Matcher::Variant v{};
+        v.len = (uint8_t)s.size();
+        std::memcpy(v.b, s.data(), s.size());
+        out.push_back(v);
+    }
 }
 
-bool Matcher::Compile(const std::u32string& pattern, const MatchOptions& opt, std::string& err)
+static std::string CharLabel(char32_t cp)
 {
+    std::string s = "'";
+    utf8::Append(s, cp);
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "' (U+%04X)", (unsigned)cp);
+    return s + buf;
+}
+
+bool Matcher::Compile(const std::u32string& pattern, const MatchOptions& opt, const Codec* codec, std::string& err)
+{
+    codec_ = (codec && codec->IsDbcs()) ? codec : nullptr;
     if (pattern.empty())
     {
         err = "検索文字列が空です";
@@ -400,11 +423,14 @@ bool Matcher::Compile(const std::u32string& pattern, const MatchOptions& opt, st
     for (char32_t cp : pattern)
     {
         Class c{};
-        if (opt.matchCase)
+        std::vector<Variant> vs;
+        MakeVariants(cp, codec_, vs);
+        if (vs.empty())
         {
-            c.v[c.count++] = MakeVariant(cp);
+            err = "文字 " + CharLabel(cp) + " は " + std::string(codec->Name()) + " で表せません";
+            return false;
         }
-        else
+        if (!opt.matchCase)
         {
             const char32_t f = utf8::SimpleFold(cp);
             const bool ascii = cp < 0x80;
@@ -414,13 +440,15 @@ bool Matcher::Compile(const std::u32string& pattern, const MatchOptions& opt, st
                 if (pr[1] == f && ((pr[0] < 0x80) == ascii)) mem.push_back(pr[0]);
             std::sort(mem.begin(), mem.end());
             mem.erase(std::unique(mem.begin(), mem.end()), mem.end());
-            if (mem.size() > 4)
-            {
-                err = "内部エラー: ケース同値類が大きすぎます";
-                return false;
-            }
-            for (char32_t m : mem) c.v[c.count++] = MakeVariant(m);
+            vs.clear();
+            for (char32_t m : mem) MakeVariants(m, codec_, vs);  // 表せない大小の別形は除外
         }
+        if (vs.size() > 8)
+        {
+            err = "内部エラー: 文字 " + CharLabel(cp) + " のバイト列の種類が多すぎます";
+            return false;
+        }
+        for (const Variant& v : vs) c.v[c.count++] = v;
         uint32_t mn = 4, mx = 0;
         for (int i = 0; i < c.count; ++i)
         {
@@ -439,7 +467,7 @@ bool Matcher::Compile(const std::u32string& pattern, const MatchOptions& opt, st
     // 固定長の先頭部分 (全バリアントが同じ長さのクラスが続く範囲) で候補バイト集合を作る
     struct Slot
     {
-        uint8_t set[4];
+        uint8_t set[8];
         int n;
         int score;
     };
@@ -478,8 +506,8 @@ bool Matcher::Compile(const std::u32string& pattern, const MatchOptions& opt, st
     const Slot& s1 = slots[best1];
     const Slot& s2 = slots[best2];
     const int nmax = std::max(s1.n, s2.n);
-    setN_ = nmax == 1 ? 1 : (nmax == 2 ? 2 : 4);
-    for (int i = 0; i < 4; ++i)
+    setN_ = nmax == 1 ? 1 : (nmax == 2 ? 2 : (nmax <= 4 ? 4 : 8));
+    for (int i = 0; i < 8; ++i)
     {
         set1_[i] = i < s1.n ? s1.set[i] : s1.set[0];
         set2_[i] = i < s2.n ? s2.set[i] : s2.set[0];
@@ -519,8 +547,17 @@ uint32_t Matcher::Verify(const uint8_t* t, uint64_t n, uint64_t pos) const
     }
     if (wholeWord_)
     {
-        if (wordStart_ && pos > 0 && utf8::IsWordChar(utf8::DecodeBefore(t, pos))) return 0;
-        if (wordEnd_ && q < n && utf8::IsWordChar(utf8::DecodeAt(t, n, q))) return 0;
+        if (codec_)
+        {
+            uint32_t l;
+            if (wordStart_ && pos > 0 && utf8::IsWordChar(codec_->DecodeAt(t, n, codec_->PrevCharStart(t, n, pos), l))) return 0;
+            if (wordEnd_ && q < n && utf8::IsWordChar(codec_->DecodeAt(t, n, q, l))) return 0;
+        }
+        else
+        {
+            if (wordStart_ && pos > 0 && utf8::IsWordChar(utf8::DecodeBefore(t, pos))) return 0;
+            if (wordEnd_ && q < n && utf8::IsWordChar(utf8::DecodeAt(t, n, q))) return 0;
+        }
     }
     return (uint32_t)(q - pos);
 }
@@ -534,7 +571,28 @@ struct Ctx
     uint64_t n;
     std::vector<Match>* out;
     Match* first;
+    mutable uint64_t kb;  // Shift_JIS / GBK: 文字の先頭と分かっている位置 (UINT64_MAX = 未確定)
 };
+
+// 一致を確認する。Shift_JIS / GBK では一致位置が文字の先頭であることも確認する
+// (例: 「ソ」= 83 5C の 5C が '\\' に一致する誤検出を防ぐ)
+inline uint32_t VerifyAt(const Ctx& c, uint64_t p)
+{
+    const uint32_t len = c.m->Verify(c.t, c.n, p);
+    const Codec* cd = c.m->codec_;
+    if (!len || !cd) return len;
+    if (c.kb != UINT64_MAX && c.kb <= p && p - c.kb <= 256)
+    {
+        // 直前に分かっている文字の先頭から読み進める (候補は増加順なので全体で線形)
+        uint64_t i = c.kb;
+        while (i < p) i += cd->CharLen(c.t, c.n, i);
+        c.kb = i;
+        return i == p ? len : 0;
+    }
+    if (!cd->IsBoundary(c.t, c.n, p)) return 0;
+    c.kb = p;
+    return len;
+}
 
 // 戻り値: first モードで見つかったら true
 inline bool Emit(const Ctx& c, uint64_t p, uint32_t len)
@@ -565,7 +623,7 @@ bool ScalarTail(const Ctx& c, uint64_t& i, uint64_t stop)
     {
         if (InSet(M.set1_, M.setN_, c.t[i + M.off1_]) && InSet(M.set2_, M.setN_, c.t[i + M.off2_]))
         {
-            if (uint32_t len = M.Verify(c.t, c.n, i))
+            if (uint32_t len = VerifyAt(c, i))
             {
                 if (Emit(c, i, len)) return true;
                 i += len;
@@ -606,7 +664,7 @@ bool ScanSse2(const Ctx& c, uint64_t begin, uint64_t stop)
         {
             const uint64_t p = i + std::countr_zero(mask);
             if (p >= stop) return false;
-            if (uint32_t len = M.Verify(t, c.n, p))
+            if (uint32_t len = VerifyAt(c, p))
             {
                 if (Emit(c, p, len)) return true;
                 next = p + len;
@@ -648,7 +706,7 @@ FR_TARGET_AVX2 bool ScanAvx2(const Ctx& c, uint64_t begin, uint64_t stop)
         {
             const uint64_t p = i + std::countr_zero(mask);
             if (p >= stop) return false;
-            if (uint32_t len = M.Verify(t, c.n, p))
+            if (uint32_t len = VerifyAt(c, p))
             {
                 if (Emit(c, p, len)) return true;
                 next = p + len;
@@ -669,21 +727,23 @@ bool Matcher::Scan(const uint8_t* t, uint64_t n, uint64_t begin, uint64_t end, s
     uint64_t stop = std::min<uint64_t>(end, n - minLen_ + 1);
     stop = std::min<uint64_t>(stop, n - off2_);
     if (begin >= stop) return false;
-    const Ctx c{this, t, n, out, first};
+    const Ctx c{this, t, n, out, first, UINT64_MAX};
     if (simd::HasAvx2())
     {
         switch (setN_)
         {
         case 1: return ScanAvx2<1>(c, begin, stop);
         case 2: return ScanAvx2<2>(c, begin, stop);
-        default: return ScanAvx2<4>(c, begin, stop);
+        case 4: return ScanAvx2<4>(c, begin, stop);
+        default: return ScanAvx2<8>(c, begin, stop);
         }
     }
     switch (setN_)
     {
     case 1: return ScanSse2<1>(c, begin, stop);
     case 2: return ScanSse2<2>(c, begin, stop);
-    default: return ScanSse2<4>(c, begin, stop);
+    case 4: return ScanSse2<4>(c, begin, stop);
+    default: return ScanSse2<8>(c, begin, stop);
     }
 }
 
@@ -700,7 +760,7 @@ bool Matcher::FindNext(const uint8_t* text, uint64_t n, uint64_t from, uint64_t 
 // ============================================================================
 // 複数パターン
 // ============================================================================
-bool MultiMatcher::Compile(const std::vector<std::u32string>& patterns, const MatchOptions& opt, std::string& err)
+bool MultiMatcher::Compile(const std::vector<std::u32string>& patterns, const MatchOptions& opt, const Codec* codec, std::string& err)
 {
     m_.clear();
     if (patterns.empty())
@@ -713,7 +773,7 @@ bool MultiMatcher::Compile(const std::vector<std::u32string>& patterns, const Ma
     for (size_t i = 0; i < patterns.size(); ++i)
     {
         Matcher m;
-        if (!m.Compile(patterns[i], opt, err))
+        if (!m.Compile(patterns[i], opt, codec, err))
         {
             err = "検索文字列 #" + std::to_string(i + 1) + ": " + err;
             return false;

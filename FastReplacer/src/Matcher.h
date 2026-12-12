@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+class Codec;
+
 struct Match
 {
     uint64_t pos;
@@ -25,7 +27,8 @@ struct MatchOptions
 class Matcher
 {
 public:
-    bool Compile(const std::u32string& pattern, const MatchOptions& opt, std::string& err);
+    // codec: 対象ファイルの文字コード (nullptr / UTF-8 は従来どおり)
+    bool Compile(const std::u32string& pattern, const MatchOptions& opt, const Codec* codec, std::string& err);
 
     // 開始位置が [begin, end) にある重ならない一致を begin から貪欲に全て列挙する。
     // 一致の末尾は end を越えてよい (n まで参照する)。
@@ -45,15 +48,16 @@ public:
     };
     struct Class
     {
-        Variant v[4];
+        Variant v[8];  // 大小文字の違い・同じ文字の別コード (Shift_JIS の NEC/IBM 拡張など)
         uint8_t count;
     };
 
     uint32_t Verify(const uint8_t* t, uint64_t n, uint64_t pos) const;
 
     uint32_t off1_ = 0, off2_ = 0;
-    uint8_t set1_[4] = {}, set2_[4] = {};
-    int setN_ = 1;  // 1, 2, 4
+    uint8_t set1_[8] = {}, set2_[8] = {};
+    int setN_ = 1;  // 1, 2, 4, 8
+    const Codec* codec_ = nullptr;  // Shift_JIS / GBK のときのみ (UTF-8 は nullptr)
 
 private:
     bool Scan(const uint8_t* t, uint64_t n, uint64_t begin, uint64_t end, std::vector<Match>* out, Match* first) const;
@@ -72,7 +76,7 @@ private:
 class MultiMatcher
 {
 public:
-    bool Compile(const std::vector<std::u32string>& patterns, const MatchOptions& opt, std::string& err);
+    bool Compile(const std::vector<std::u32string>& patterns, const MatchOptions& opt, const Codec* codec, std::string& err);
     void FindAll(const uint8_t* text, uint64_t n, uint64_t begin, uint64_t end, std::vector<Match>& out) const;
     bool FindNext(const uint8_t* text, uint64_t n, uint64_t from, uint64_t end, Match& m) const;
     uint32_t MinLen() const { return minLen_; }

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """FastReplacer の結果を Python の素朴な参照実装と突き合わせるランダムテスト。
 
-usage: python3 test_fastreplacer.py <FastReplacer 実行ファイル> [--cases N] [--wine]
+usage: python3 test_fastreplacer.py <FastReplacer 実行ファイル> [--cases N] [--wine] [--encoding utf-8|sjis|gbk]
 """
 import argparse
+import bisect
 import os
 import random
 import re
@@ -40,7 +41,72 @@ def eq_cp(a, b, match_case):
     return (a < 0x80) == (b < 0x80) and fold(a) == fold(b)
 
 
+class Dbcs:
+    """Shift_JIS(CP932) / GBK(CP936) の参照実装 (ツールと同じ構造規則: 先行バイト + 後続バイトなら 2 バイト文字)"""
+
+    def __init__(self, tool_name, codec):
+        self.tool_name = tool_name
+        self.codec = codec
+        if codec == "cp932":
+            self.lead = lambda b: 0x81 <= b <= 0x9F or 0xE0 <= b <= 0xFC
+            self.trail = lambda b: 0x40 <= b <= 0x7E or 0x80 <= b <= 0xFC
+            self.single_override = {}
+        else:
+            self.lead = lambda b: 0x81 <= b <= 0xFE
+            self.trail = lambda b: 0x40 <= b <= 0x7E or 0x80 <= b <= 0xFE
+            self.single_override = {0x80: 0x20AC}  # Windows CP936 の €
+
+    def unit_cp(self, bs: bytes):
+        if len(bs) == 1 and bs[0] in self.single_override:
+            return self.single_override[bs[0]]
+        if len(bs) == 1 and self.lead(bs[0]):
+            return 0xFFFD
+        try:
+            s = bs.decode(self.codec)
+            return ord(s) if len(s) == 1 else 0xFFFD
+        except UnicodeDecodeError:
+            return 0xFFFD
+
+    def units(self, data: bytes):
+        out, i, n = [], 0, len(data)
+        while i < n:
+            L = 2 if (self.lead(data[i]) and i + 1 < n and self.trail(data[i + 1])) else 1
+            out.append((self.unit_cp(data[i:i + L]), i, L))
+            i += L
+        return out
+
+    def encode(self, s: str):
+        """表せなければ None (ツールより保守的: Python で表せるものだけ)"""
+        try:
+            return s.encode(self.codec)
+        except UnicodeEncodeError:
+            return None
+
+    def disp(self, data: bytes, a: int, b: int, us=None):
+        """[a, b) を表示用文字列に (ツールの変換 + エスケープ規則と同じ)"""
+        out = []
+        for cp, off, L in (us if us is not None else self.units(data[a:b])):
+            raw = data[a + off:a + off + L] if us is None else data[off:off + L]
+            if cp == 0xFFFD or 0x80 <= cp <= 0x9F:
+                out.append("".join("\\x%02X" % x for x in raw))
+            elif cp < 0x20 or cp == 0x7F:
+                out.append({9: "\\t", 13: "\\r", 10: "\\n"}.get(cp, "\\x%02X" % cp))
+            else:
+                out.append(chr(cp))
+        return "".join(out)
+
+
+ENC = None  # None = UTF-8
+
+
 def units(data: bytes):
+    """(cp, byte_offset) の列"""
+    if ENC:
+        return [(cp, off) for cp, off, _ in ENC.units(data)]
+    return units_utf8(data)
+
+
+def units_utf8(data: bytes):
     """(cp, byte_offset) の列。不正バイトはサロゲートエスケープ。"""
     s = data.decode("utf-8", errors="surrogateescape")
     out, off = [], 0
@@ -91,7 +157,11 @@ def ref_find(data: bytes, pats, match_case: bool, whole_word: bool):
 def line_col(data: bytes, pos: int):
     line = data.count(b"\n", 0, pos) + 1
     ls = data.rfind(b"\n", 0, pos) + 1
-    col = sum(1 for x in data[ls:pos] if (x & 0xC0) != 0x80) + 1
+    if ENC:
+        offs = [off for _, off, _ in ENC.units(data)]
+        col = bisect.bisect_left(offs, pos) - bisect.bisect_left(offs, ls) + 1
+    else:
+        col = sum(1 for x in data[ls:pos] if (x & 0xC0) != 0x80) + 1
     return line, col
 
 
@@ -114,12 +184,35 @@ PIECES = [
     " ", " ", "  ", "\n", "\r\n", "\t", ".", ",", "-", "_", "1", "23",
 ]
 BAD = [b"\xff", b"\xe3\x81", b"\x80", b"\xf0\x9f\x98", b"\xc0\xaf", b"\xed\xa0\x80"]
+# Shift_JIS / GBK 用: 後続バイトが ASCII と同じ値になる文字 (誤一致の検証)、同じ文字の別コード、不正・未定義のバイト列
+DBCS_PIECES = {
+    "cp932": ["ソ", "表", "能", "十", "ア", "イ", "予", "申", "ポ", "ｱｲｳ", "髙橋", "﨑", "￢", "∪", "Ⅰ", "ⅰ", "ア\\", "@ア[", "ＡＢＣ", "ａｂｃ", "σΣ", "Шш"],
+    "gbk": ["乗", "表", "吣", "丂", "丄", "繁體", "简体", "中文", "髙", "ＡＢＣ", "ａｂｃ", "σΣ", "Шш", "@乗[", "\\"],
+}
+DBCS_RAW = {
+    "cp932": [b"\xee\xe0", b"\xfa\x54", b"\x87\x9c", b"\xfa\x4a", b"\xee\xef"],  # 髙(NEC選定) ￢(IBM) ∪(NEC) Ⅰ(IBM) ⅰ(NEC選定)
+    "gbk": [],
+}
+DBCS_BAD = {
+    "cp932": [b"\x81", b"\x81\n", b"\x80", b"\xa0", b"\xfd", b"\x85\x40", b"\xfc"],
+    "gbk": [b"\xff", b"\x81", b"\x81\n", b"\x80", b"\xa1\x40", b"\xfe"],
+}
 
 
 def rand_text(rng, nbytes):
     parts, size = [], 0
+    if ENC:
+        pieces = [x for x in PIECES + DBCS_PIECES[ENC.codec] if ENC.encode(x) is not None]
     while size < nbytes:
-        if rng.random() < 0.02:
+        if ENC:
+            r = rng.random()
+            if r < 0.03:
+                b = rng.choice(DBCS_BAD[ENC.codec])
+            elif r < 0.06 and DBCS_RAW[ENC.codec]:
+                b = rng.choice(DBCS_RAW[ENC.codec])
+            else:
+                b = ENC.encode(rng.choice(pieces))
+        elif rng.random() < 0.02:
             b = rng.choice(BAD)
         else:
             b = rng.choice(PIECES).encode("utf-8")
@@ -128,17 +221,27 @@ def rand_text(rng, nbytes):
     return b"".join(parts)
 
 
+def text_of(data: bytes) -> str:
+    """パターン抽出用の文字列 (不正部分は除く)"""
+    if ENC:
+        return "".join(chr(cp) for cp, _ in units(data) if cp != 0xFFFD and not (0x80 <= cp <= 0x9F))
+    return data.decode("utf-8", errors="replace").replace("\ufffd", "")
+
+
 def rand_pattern(rng, data: bytes):
     if rng.random() < 0.3:
-        pat = "".join(rng.choice(PIECES) for _ in range(rng.randint(1, 3)))
+        src = PIECES + (DBCS_PIECES[ENC.codec] if ENC else [])
+        pat = "".join(rng.choice(src) for _ in range(rng.randint(1, 3)))
     else:
-        s = data.decode("utf-8", errors="replace")
+        s = text_of(data)
         if not s:
             return "a"
         a = rng.randrange(len(s))
         pat = s[a:a + rng.randint(1, 8)]
-        pat = "".join(c.upper() if rng.random() < 0.3 else c for c in pat if c != "\ufffd")
+        pat = "".join(c.upper() if rng.random() < 0.3 and len(c.upper()) == 1 else c for c in pat)
     pat = pat.replace("\ufffd", "")
+    if ENC:
+        pat = "".join(c for c in pat if ENC.encode(c) is not None)
     return pat or "a"
 
 
@@ -191,18 +294,19 @@ def check_context(data: bytes, b: int, l: int, raw: str, W: int):
     i0 = rest.index("【")
     i1 = rest.rindex("】")
     left, match, right = rest[:i0], rest[i0 + 1:i1], rest[i1 + 1:]
-    wm = disp_escape(data[b:b + l])
+    dsp = (lambda x, y: ENC.disp(data, x, y)) if ENC else (lambda x, y: disp_escape(data[x:y]))
+    wm = dsp(b, b + l)
     if match != wm and not (match.endswith("..") and wm.startswith(match[:-2])):
         return "一致部分 %r != %r" % (match, wm)
     ls = data.rfind(b"\n", 0, b) + 1
-    before = disp_escape(data[ls:b])
+    before = dsp(ls, b)
     if not before.endswith(left.lstrip(" ")):
         return "左の文脈が行の内容と一致しない"
     le = data.find(b"\n", b + l)
     le = len(data) if le < 0 else le
     if le > b + l and data[le - 1:le] == b"\r" and le < len(data):
         le -= 1
-    after = disp_escape(data[b + l:le])
+    after = dsp(b + l, le)
     if not after.startswith(right):
         return "右の文脈が行の内容と一致しない"
     w = sum(char_width(c) for c in raw)
@@ -231,7 +335,13 @@ def main():
     ap.add_argument("--cases", type=int, default=300)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--wine", action="store_true")
+    ap.add_argument("--encoding", default="utf-8", choices=["utf-8", "sjis", "gbk"])
     a = ap.parse_args()
+    global ENC
+    if a.encoding == "sjis":
+        ENC = Dbcs("sjis", "cp932")
+    elif a.encoding == "gbk":
+        ENC = Dbcs("gbk", "gbk")
     rng = random.Random(a.seed)
     prefix = (["/usr/lib/wine/wine64", a.exe] if a.wine else [a.exe])
     env_fail = 0
@@ -252,7 +362,7 @@ def main():
             pats = [rand_pattern(rng, sample) for _ in range(rng.choice([1, 1, 2, 3]))]
             if len(pats) > 1 and rng.random() < 0.6:
                 # 同じ位置で競合するパターン (接頭辞 / 延長) を混ぜて最長一致の選択を検証する
-                txt = sample.decode("utf-8", errors="replace").replace("\ufffd", "")
+                txt = text_of(sample)
                 if len(txt) > 4:
                     a0 = rng.randrange(len(txt) - 3)
                     base = txt[a0:a0 + rng.randint(2, 5)]
@@ -260,7 +370,7 @@ def main():
                     group = [base[:-1] or base, base, longer]
                     rng.shuffle(group)
                     pats[:2] = group[:2] if len(pats) == 2 else group[:3]
-            rep = rng.choice(["", "X", "置換後", "longer-replacement", "\n", "a"])
+            rep = rng.choice([x for x in ["", "X", "置換後", "longer-replacement", "\n", "a", "ソ\\表"] if ENC is None or ENC.encode(x) is not None])
             mc = rng.random() < 0.4
             ww = rng.random() < 0.4
             rec = rng.random() < 0.5
@@ -294,7 +404,8 @@ def main():
                         args += ["-" + value_opt, value]
                 for p in rest_pats:
                     args += (["--find=" + esc(p)] if rng.random() < 0.3 else ["-f", esc(p)])
-                return args + ["-t", str(threads), "--chunk-size", str(chunk), "-W", str(W)] + io
+                enc_opt = (["-E", ENC.tool_name] if ENC else (["--encoding=utf-8"] if rng.random() < 0.2 else []))
+                return args + ["-t", str(threads), "--chunk-size", str(chunk), "-W", str(W)] + io + enc_opt
 
             targets = [n for n in files if rec or os.path.dirname(n) == d]
             expect = {n: ref_find(files[n], pats, mc, ww) for n in targets}
@@ -358,7 +469,7 @@ def main():
             for n, data in files.items():
                 with open(n, "rb") as f:
                     now = f.read()
-                want = ref_replace(data, expect[n], rep.encode("utf-8")) if n in expect else data
+                want = ref_replace(data, expect[n], ENC.encode(rep) if ENC else rep.encode("utf-8")) if n in expect else data
                 if now != want:
                     print("FAIL(replace) %s file=%s rargs=%r" % (ctx, n, rargs))
                     env_fail += 1
@@ -371,7 +482,7 @@ def main():
                 print("... %d cases" % (case + 1), flush=True)
     finally:
         shutil.rmtree(root, ignore_errors=True)
-    print("RESULT: %s (%d failures / %d cases, %d expected matches)" % ("OK" if env_fail == 0 else "NG", env_fail, a.cases, total_matches))
+    print("RESULT: %s (%d failures / %d cases, %d expected matches, encoding %s)" % ("OK" if env_fail == 0 else "NG", env_fail, a.cases, total_matches, a.encoding))
     sys.exit(1 if env_fail else 0)
 
 

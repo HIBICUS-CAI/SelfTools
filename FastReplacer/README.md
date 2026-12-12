@@ -1,6 +1,6 @@
 # FastReplacer
 
-指定フォルダ内の全ファイルを UTF-8 テキストとして扱い、文字列を高速に検索・置換するコマンドラインツール (Windows x64 / C++20)。
+指定フォルダ内の全ファイルをテキスト (UTF-8 / Shift_JIS / GBK) として扱い、文字列を高速に検索・置換するコマンドラインツール (Windows x64 / C++20)。
 数 GB 以上の巨大ファイルを想定し、速度を最優先にしている (メモリ使用量は二の次)。
 
 ## 使い方
@@ -21,6 +21,7 @@ FastReplacer <フォルダ> -f <検索> [-f <検索2> ...] -s [オプション] 
 | `-e, --escape` | `\\ \n \r \t \0 \xHH \uXXXX \UXXXXXXXX` を解釈する |
 | `-o, --report <path>` | 結果をファイルに書き出す (指定時のみ。検索モードでは画面表示の代わり) |
 | `-W, --width <cols>` | 結果 1 項目の表示幅 (桁)。既定は端末の幅 (取得できなければ 160) |
+| `-E, --encoding <name>` | 対象ファイルの文字コード: `utf-8` (既定) / `shift_jis` (`sjis`, `cp932`) / `gbk` (`cp936`, `gb2312`)。全ファイルに同じものを適用 |
 | `-t, --threads <n>` | スレッド数 (既定: 論理コア数) |
 | `--tempfile` | ページャ表示用の結果をメモリではなく一時ファイルに置く (結果が膨大な場合向け) |
 | `--sequential` | ファイルを 1 つずつ処理する (既定は書き出しと次ファイルの検索を重ねる。HDD 向け) |
@@ -80,6 +81,19 @@ FastReplacer D:\logs -f "timeout" -f "refused" -s -o D:\report.txt
 - **単語単位**: パターンの先頭 (末尾) が単語文字の場合、その直前 (直後) が単語文字でないこと。
   単語文字は .NET 正規表現の `\w` と同じ `[\p{L}\p{Mn}\p{Nd}\p{Pc}]`。日本語の漢字・かなも単語文字として扱う。
 
+### 文字コード (`-E`)
+
+- 検索文字列・置換文字列 (コマンドラインでは UTF-8) を指定の文字コードに変換して照合・置換する。
+  その文字コードで表せない文字があればエラーで終了する。置換箇所以外のバイトは一切変更しない。
+- **Shift_JIS (CP932) / GBK (CP936)**:
+  - 一致位置が文字の先頭であることを確認する (例: 「ソ」= `83 5C` の 2 バイト目が `\` に、「ア」= `83 41` の 2 バイト目が `A` に一致する誤検出を防ぐ)。
+  - 同じ文字に複数のコードがある場合 (CP932 の NEC 特殊文字と IBM 拡張、NEC 選定 IBM 拡張と IBM 拡張: 例 `髙` = `EE E0` / `FB FC`) はどちらにも一致する。置換で書き込むのは正規のコード。
+  - 大小区別なし・単語単位・列番号 (文字数) は、その文字コードで解釈した文字で判定する。行番号は 0x0A を数える (2 バイト文字の一部にはならない)。
+  - 先行バイトの次が後続バイトなら 2 バイト文字として扱い、未定義の組・単独の先行バイトなどはどの文字とも一致しない。
+  - 結果の前後文は UTF-8 に変換して表示する (未定義・不正なバイトは `\xHH`)。
+  - 変換表は Python 標準の `cp932` / `gbk` コーデックから生成 (`tools/gen_codepage.py`)。GBK は Windows の CP936 と同じく `0x80` を `€` とする。
+    GBK のユーザー定義領域は未定義として扱う。
+
 ## 置換の動作
 
 - 一致があったファイルのみ、同じフォルダに `<元ファイル名>.frtmp` を書き出してから `ReplaceFileW` で置き換える
@@ -106,15 +120,16 @@ FastReplacer D:\logs -f "timeout" -f "refused" -s -o D:\report.txt
 - CMake: `cmake -S . -B build && cmake --build build --config Release`
 - MinGW (クロス): `x86_64-w64-mingw32-g++-posix -std=c++20 -O2 -municode -static -o FastReplacer.exe src/*.cpp`
 
-`src/UnicodeData.inc` は `python tools/gen_unicode.py` で生成 (Python の unicodedata を使用)。
+`src/UnicodeData.inc` は `python tools/gen_unicode.py` で、`src/CodePageData.inc` は `python tools/gen_codepage.py` で生成 (Python の unicodedata / 標準コーデックを使用)。
 
 ## テスト
 
 ```
-python tests/test_fastreplacer.py <FastReplacer 実行ファイル> --cases 300
+python tests/test_fastreplacer.py <FastReplacer 実行ファイル> --cases 300 [--encoding utf-8|sjis|gbk]
 ```
 
 ランダムなテキスト (日本語・ギリシャ文字・特殊ケース文字・不正 UTF-8・CRLF を含む) の複数ファイルに対し、
 チャンクサイズ 1 バイト〜1 MiB、スレッド数 1〜8、複数の `-f` (同位置で競合するものを含む)、オプションのまとめ指定、
-ファイル間の重ね合わせの有無で、Python の素朴な参照実装と検索結果 (行・列・オフセット・番号) と置換結果を突き合わせる。
+ファイル間の重ね合わせの有無で、Python の素朴な参照実装と検索結果 (行・列・オフセット・番号・前後文) と置換結果を突き合わせる。
+`--encoding sjis|gbk` では、後続バイトが ASCII と同じ値になる文字・同じ文字の別コード・不正/未定義のバイト列を混ぜたテキストで検証する。
 `tests/bigfile_test.py` は 4 GiB 超ファイルでの検証。`tests/pager_test.py` は疑似端末上でページャを操作する検証 (POSIX 専用)。

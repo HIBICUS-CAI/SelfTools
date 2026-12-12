@@ -4,6 +4,7 @@
 #include <cstring>
 #include <vector>
 
+#include "Encoding.h"
 #include "Matcher.h"
 
 #ifdef _WIN32
@@ -289,8 +290,32 @@ void ComputeBounds(const uint8_t* t, uint64_t n, uint64_t pos, uint32_t len, int
 }
 }  // namespace
 
-void BuildContext(const uint8_t* t, uint64_t n, uint64_t pos, uint32_t len, int budget, Context& out)
+// Shift_JIS / GBK: 一致の前後 (表示に足りる範囲) を UTF-8 に変換した作業用バッファを作る
+static void ConvertWindow(const Codec* cd, const uint8_t* t, uint64_t n, uint64_t pos, uint32_t len, int budget, std::string& buf,
+                          uint64_t& pos2, uint32_t& len2)
 {
+    // 左右に使う桁は最大でも budget / 2 + 1。1 文字は 2 バイト以下・表示幅 1 以上なので budget バイトあれば足りる
+    const uint64_t maxBytes = (uint64_t)std::max(budget, 1) + 16;
+    const uint64_t ls = cd->LeftWindowStart(t, pos, maxBytes);
+    const uint64_t re = cd->RightWindowEnd(t, n, pos + len, maxBytes);
+    cd->AppendDisplayUtf8(t, n, ls, pos, buf);
+    pos2 = buf.size();
+    cd->AppendDisplayUtf8(t, n, pos, pos + len, buf);
+    len2 = (uint32_t)(buf.size() - pos2);
+    cd->AppendDisplayUtf8(t, n, pos + len, re, buf);
+}
+
+void BuildContext(const uint8_t* t, uint64_t n, uint64_t pos, uint32_t len, int budget, Context& out, const Codec* cd)
+{
+    if (cd && cd->IsDbcs())
+    {
+        std::string buf;
+        uint64_t p2;
+        uint32_t l2;
+        ConvertWindow(cd, t, n, pos, len, budget, buf, p2, l2);
+        BuildContext((const uint8_t*)buf.data(), buf.size(), p2, l2, budget, out, nullptr);
+        return;
+    }
     out = Context();
     Bounds bd;
     ComputeBounds(t, n, pos, len, budget, bd);
@@ -303,16 +328,26 @@ void BuildContext(const uint8_t* t, uint64_t n, uint64_t pos, uint32_t len, int 
         EmitRange(out.right, t, pos + len, bd.rightEnd);
 }
 
-void AppendContextText(std::string& out, const uint8_t* t, uint64_t n, uint64_t pos, uint32_t len, int budget)
+void AppendContextText(std::string& out, const uint8_t* t, uint64_t n, uint64_t pos, uint32_t len, int budget, const Codec* cd)
 {
+    if (cd && cd->IsDbcs())
+    {
+        thread_local std::string buf;
+        buf.clear();
+        uint64_t p2;
+        uint32_t l2;
+        ConvertWindow(cd, t, n, pos, len, budget, buf, p2, l2);
+        AppendContextText(out, (const uint8_t*)buf.data(), buf.size(), p2, l2, budget, nullptr);
+        return;
+    }
     Bounds bd;
     ComputeBounds(t, n, pos, len, budget, bd);
     out.append((size_t)bd.pad, ' ');
     EmitRange(out, t, bd.leftStart, pos);
-    out += "【";
+    out.append("【", 3);  // (長さを明示: 一致ごとに走るため)
     EmitRange(out, t, pos, bd.matchEnd);
-    if (bd.cut) out += "..";
-    out += "】";
+    if (bd.cut) out.append("..", 2);
+    out.append("】", 3);
     if (!bd.cut) EmitRange(out, t, pos + len, bd.rightEnd);
 }
 
